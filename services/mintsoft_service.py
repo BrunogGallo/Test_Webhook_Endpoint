@@ -17,6 +17,7 @@ from loggers.main_logger import get_logger
 from clients.mintsoftClient import MintsoftOrderClient
 from mappers.main_mapper import map_return
 from mappers.mintsoft_mapper import map_client, map_warehouse
+from services.return_guard import mark_return_confirmed
 
 
 def _normalize_order_number(value) -> str:
@@ -139,6 +140,74 @@ class MintsoftReturnService:
             return self._get_storefront_order_number(data)
         except Exception:
             return None
+
+    def alert_unprocessed_linked_items(self, data) -> None:
+        """Avisa por mail de los `linked_line_items` que este servicio no sube.
+
+        Solo procesamos `line_items`. Los linked que son work capture llegan en su
+        propio webhook `unexpected-item`, pero los que pertenecen a OTRO RMA
+        (otra orden u otro tracking, ej. el Nova Top de #A11291523 que se escaneó
+        en la caja de #A11277516) no aparecen en ningún `line_items` de este
+        evento y pueden quedar sin subir a Mintsoft. No los subimos
+        automáticamente porque, si después llega el webhook de su propio RMA, se
+        duplicarían; se avisa para revisarlos a mano. Nunca lanza.
+        """
+        try:
+            event_data = data.get("event_data") or {}
+            line_items = event_data.get("line_items") or []
+            linked = event_data.get("linked_line_items") or []
+            if not linked:
+                return
+
+            own_ids = {li.get("id") for li in line_items if li}
+            own_orders = {
+                _normalize_order_number(li.get("storefront_order_number"))
+                for li in line_items if li
+            }
+            own_trackings = {
+                (li.get("tracking_number") or "").strip() for li in line_items if li
+            }
+
+            foreign = []
+            for item in linked:
+                if not item or item.get("id") in own_ids or item.get("work_capture"):
+                    continue
+                order = _normalize_order_number(item.get("storefront_order_number"))
+                tracking = (item.get("tracking_number") or "").strip()
+                if order not in own_orders or tracking not in own_trackings:
+                    foreign.append({
+                        "sku": item.get("sku"),
+                        "quantity": item.get("quantity"),
+                        "disposition": item.get("disposition"),
+                        "storefront_order_number": item.get("storefront_order_number"),
+                        "tracking_number": item.get("tracking_number"),
+                        "put_away_bin": item.get("put_away_bin"),
+                        "line_item_id": item.get("id"),
+                    })
+
+            if not foreign:
+                return
+
+            reference = (line_items[0] or {}).get("tracking_number") if line_items else None
+            self.logger.warning(
+                f"Return {reference}: {len(foreign)} linked item(s) de otro RMA no se suben a Mintsoft: {foreign}"
+            )
+            self._send_error_email(
+                method="alert_unprocessed_linked_items",
+                error=RuntimeError(
+                    "La caja trae items vinculados de otro RMA que no se suben "
+                    "automáticamente. Verificar si llegaron en el webhook de su "
+                    "propio RMA; si no, subirlos a mano."
+                ),
+                order_reference=reference,
+                context={
+                    "rma": event_data.get("rma"),
+                    "merchant_name": self._get_merchant_name(data),
+                    "linked_items": foreign,
+                },
+            )
+        except Exception as e:
+            self.logger.error(f"Error revisando linked_line_items: {e}", exc_info=True)
 
     def fetch_mintsoft_orders(self, data) -> List[Dict]:
         self.logger.info("Starting to fetch Mintsoft orders")
@@ -494,6 +563,7 @@ class MintsoftReturnService:
             # Step 3: Confirm the return
             self.logger.info(f"Confirming return {return_id}")
             response = self.client.confirm_return(return_id)
+            mark_return_confirmed(return_id)
             self.logger.info(f"Confirmed return {return_id}: {response}")
 
             return None
@@ -520,11 +590,80 @@ class MintsoftReturnService:
             )
             return None
     
+    def _send_reallocation_failures_email(self, data, failures, merchant_name, client_id) -> None:
+        """Un solo mail con todos los items que no se pudieron pasar a su caja."""
+        event_data = data.get("event_data") or {}
+        line_items = event_data.get("line_items") or []
+        reference = (line_items[0] or {}).get("tracking_number") if line_items else None
+        if not reference:
+            customer_email = (event_data.get("customer") or {}).get("email")
+            reference = f"{event_data.get('completed_at')}-{customer_email}"
+
+        # Un item "no llegó a la caja" si falló la validación, la creación de la
+        # caja o el transfer. Si solo falló la cuarentena, el transfer salió bien.
+        not_moved_ids = {
+            f.get("line_item_id") for f in failures
+            if not f.get("paso_fallido", "").startswith("poner en cuarentena")
+        }
+        not_moved_skus, quarantine_only_skus = [], []
+        for f in failures:
+            target = not_moved_skus if f.get("line_item_id") in not_moved_ids else quarantine_only_skus
+            if f.get("sku") not in target:
+                target.append(f.get("sku"))
+            if f.get("line_item_id") not in not_moved_ids:
+                f["stock_quedo_en"] = "llegó a la caja; revisar estado de cuarentena"
+
+        parts = []
+        if not_moved_skus:
+            parts.append(
+                f"{len(not_moved_skus)} item(s) NO llegaron a su caja y quedaron en RET / RET-TEMP: "
+                f"{', '.join(map(str, not_moved_skus))}. Moverlos a mano."
+            )
+        if quarantine_only_skus:
+            parts.append(
+                f"{len(quarantine_only_skus)} item(s) llegaron a la caja pero falló la cuarentena: "
+                f"{', '.join(map(str, quarantine_only_skus))}. Revisar que estén en cuarentena."
+            )
+
+        self._send_error_email(
+            method="reallocate_return_items",
+            error=RuntimeError(" ".join(parts)),
+            order_reference=reference,
+            context={
+                "merchant_name": merchant_name,
+                "client_id": client_id,
+                "rma": event_data.get("rma"),
+                "items_fallidos": failures,
+            },
+        )
+
     def reallocate_return_items(self, data):
         merchant_name = self._get_merchant_name(data)
         client_id = map_client(merchant_name) # Si no encuentra devuelve None
         event_data = data.get("event_data")
         line_items = event_data.get("line_items", [])
+
+        # Items que no llegaron a su caja: se avisan todos juntos en un solo mail
+        # al final, y se sigue con el resto de los items.
+        failures = []
+        response = None
+
+        def _record_failure(item, step, error, source_location):
+            entry = {
+                "sku": item.get("sku"),
+                "quantity": item.get("quantity"),
+                "disposition": item.get("disposition"),
+                "put_away_bin": item.get("put_away_bin"),
+                "paso_fallido": step,
+                "error": str(error),
+                "stock_quedo_en": source_location,
+                "line_item_id": item.get("id"),
+            }
+            body = getattr(error, "body", None)
+            if body is not None:
+                entry["respuesta_mintsoft"] = body
+            failures.append(entry)
+            self.logger.error(f"Reallocation falló para {entry['sku']} en '{step}': {error}")
 
         try:
             for item in line_items:
@@ -532,10 +671,21 @@ class MintsoftReturnService:
                 sku, product_id = self.client.get_product_id(sku, client_id, item.get("barcode"))
                 merchant = self._get_merchant_name(data)
                 warehouse = map_warehouse(merchant) # 3 si es Wholesale, 5 si es E-Comm
-                carton_code = item.get("put_away_bin")
+                carton_code = (item.get("put_away_bin") or "").strip()
 
                 disposition = item.get("disposition")
-                if disposition == "Return to Stock": # Stock en buenas condiciones
+                is_good_stock = disposition == "Return to Stock"
+                source_location = "RET" if is_good_stock else "RET-TEMP"
+
+                if not carton_code:
+                    _record_failure(
+                        item, "validar put_away_bin",
+                        "El webhook no trae put_away_bin: no se sabe a qué caja transferir",
+                        source_location,
+                    )
+                    continue
+
+                if is_good_stock: # Stock en buenas condiciones
 
                     reallocation_data = {
                         "SourceWarehouseId": warehouse,
@@ -563,10 +713,17 @@ class MintsoftReturnService:
                             "LocationId": returns_location_id
                         }
 
-                        self.client.create_carton(carton_data, client_id)
+                        try:
+                            self.client.create_carton(carton_data, client_id)
+                        except Exception as e:
+                            _record_failure(item, "crear caja", e, source_location)
+                            continue
 
-                    response = self.client.transfer_stock(reallocation_data)
-                    print(response)
+                    try:
+                        response = self.client.transfer_stock(reallocation_data)
+                        print(response)
+                    except Exception as e:
+                        _record_failure(item, "transferir a la caja", e, source_location)
 
                 else: # Stock a mandar a cuarentena
 
@@ -605,14 +762,28 @@ class MintsoftReturnService:
                             "LocationId": temporary_location_id
                         }
 
-                        self.client.create_carton(carton_data, client_id)
+                        try:
+                            self.client.create_carton(carton_data, client_id)
+                        except Exception as e:
+                            _record_failure(item, "crear caja", e, source_location)
+                            continue
 
-                    self.client.quarantine_stock(quarantine_data)
-                    self.logger.info(f"{sku} from Return set to Quarantine at Location: {item.get("put_away_bin")}")
+                    # Si la cuarentena falla igual se intenta el transfer (como antes),
+                    # pero queda registrado para el mail.
+                    try:
+                        self.client.quarantine_stock(quarantine_data)
+                        self.logger.info(f"{sku} from Return set to Quarantine at Location: {carton_code}")
+                    except Exception as e:
+                        _record_failure(item, "poner en cuarentena", e, source_location)
 
-                    response = self.client.transfer_stock(reallocation_data)
-                    print(response)
+                    try:
+                        response = self.client.transfer_stock(reallocation_data)
+                        print(response)
+                    except Exception as e:
+                        _record_failure(item, "transferir a la caja (cuarentena)", e, source_location)
 
+            if failures:
+                self._send_reallocation_failures_email(data, failures, merchant_name, client_id)
 
             return response
 
@@ -638,3 +809,7 @@ class MintsoftReturnService:
                 },
             )
             raise
+
+
+
+        
