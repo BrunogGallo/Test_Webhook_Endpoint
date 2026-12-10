@@ -1,5 +1,7 @@
 import os
+import re
 import smtplib
+import unicodedata
 from email.message import EmailMessage
 
 clients = [
@@ -95,7 +97,13 @@ def _send_unmapped_client_email(tb_name: str) -> None:
         msg.set_content(
             f"El cliente '{tb_name}' no está en la lista de clientes de "
             f"mappers/mintsoft_mapper.py, por lo que map_client() y map_warehouse() "
-            f"devolvieron None y la devolución no se pudo mapear."
+            f"devolvieron None y la devolución no se pudo mapear.\n\n"
+            # repr + código de cada carácter no ASCII: deja ver guiones largos,
+            # espacios no separables, etc. que en el texto se ven iguales.
+            f"Nombre exacto recibido: {tb_name!r}\n"
+            f"Caracteres no ASCII: "
+            f"{[(c, f'U+{ord(c):04X}', unicodedata.name(c, '?')) for c in tb_name if ord(c) > 127] or 'ninguno'}\n"
+            f"Nombre normalizado que se buscó: {_normalize_name(tb_name)!r}"
         )
 
         with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
@@ -112,18 +120,33 @@ def _send_unmapped_client_email(tb_name: str) -> None:
         pass
 
 
-#
+_DASHES = re.compile(r"[‐‑‒–—―−﹘﹣－]")
+
+
+def _normalize_name(name) -> str:
+    """Normaliza el nombre del merchant para compararlo: minúsculas, guiones
+    largos/unicode -> '-', espacios raros (no separables, dobles, tabs) -> un
+    espacio, sin espacios en los bordes. Ej: 'Mister Zimi – QC ' -> 'mister zimi - qc'.
+    No saca acentos ('compañía fantástica' sigue igual)."""
+    text = unicodedata.normalize("NFKC", str(name or ""))
+    text = _DASHES.sub("-", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip().lower()
+
+
 def map_client(tb_name:str):
+    target = _normalize_name(tb_name)
     for client in clients:
-        if client["tb_name"].lower() == tb_name.lower():
+        if _normalize_name(client["tb_name"]) == target:
             return client["m_id"]
-    if tb_name.lower() not in IGNORED_CLIENTS:
+    if target not in IGNORED_CLIENTS:
         _send_unmapped_client_email(tb_name)
     return None
 
 def map_warehouse(tb_name:str):
+    target = _normalize_name(tb_name)
     for client in clients:
-        if client["tb_name"].lower() == tb_name.lower():
+        if _normalize_name(client["tb_name"]) == target:
             return client["warehouse_id"]
     return None
 
